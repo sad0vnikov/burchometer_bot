@@ -3,6 +3,8 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+DEFAULT_OPENAI_MODEL = "gpt-5-nano"
+
 
 class ConfigError(ValueError):
     """A configuration error safe to display without raw settings."""
@@ -21,6 +23,8 @@ class GroupPolicy:
 class Settings:
     token: str = field(repr=False)
     groups: dict[int, GroupPolicy]
+    openai_api_key: str = field(default="", repr=False)
+    openai_model: str = DEFAULT_OPENAI_MODEL
 
 
 def _unique_keys(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -95,4 +99,9 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
                 "Настройки группы в BURCHOMETR_GROUPS должны быть JSON-объектом."
             )
         policies[int(chat_id)] = _group_policy(policy)
-    return Settings(token, policies)
+    return Settings(
+        token,
+        policies,
+        openai_api_key=environ.get("OPENAI_API_KEY", "").strip(),
+        openai_model=environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL,
+    )

@@ -9,13 +9,15 @@ from time import monotonic, sleep
 from typing import Any
 
 from .config import GroupPolicy
-from .replies import UNHAPPY, grumble
+from .openai_analysis import ResponsesAPI, bounded_text
+from .replies import UNHAPPY, clean_text, grumble
 from .telegram import TelegramAPI, TelegramError
 
 LOGGER = logging.getLogger("burchometr")
 COMMAND = re.compile(r"/grumble(?:@(?P<target>[a-zA-Z0-9_]+))?", re.IGNORECASE)
 ADDRESSED_COMMAND = re.compile(r"(?<!\S)/[a-zA-Z0-9_]+@([a-zA-Z0-9_]+)\b")
 SENSITIVE_ENTITIES = ("url", "text_link", "phone_number", "email", "mention")
+OPENAI_EXCLUDED_ENTITIES = ("text_mention", "blockquote", "expandable_blockquote")
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,8 @@ class Message:
     thread_id: int | None
     text: str
     sensitive_ranges: list[tuple[int, int]]
+    openai_excluded_ranges: list[tuple[int, int]]
+    exclude_from_openai: bool
 
     @classmethod
     def from_update(cls, update: dict[str, Any]) -> "Message | None":
@@ -54,20 +58,44 @@ class Message:
         if not isinstance(text, str) or not text.strip():
             return None
         ranges = []
+        excluded_ranges = []
+        exclude_from_openai = (
+            "forward_origin" in message
+            or "forward_date" in message
+            or message.get("is_automatic_forward") is True
+        )
         if isinstance(entities, list):
+            text_units = len(text.encode("utf-16-le", errors="surrogatepass")) // 2
             for entity in entities:
-                if (
-                    not isinstance(entity, dict)
-                    or entity.get("type") not in SENSITIVE_ENTITIES
-                ):
+                if not isinstance(entity, dict):
+                    continue
+                entity_type = entity.get("type")
+                if entity_type not in SENSITIVE_ENTITIES + OPENAI_EXCLUDED_ENTITIES:
                     continue
                 offset, length = entity.get("offset"), entity.get("length")
-                if type(offset) is int and type(length) is int:
+                if (
+                    type(offset) is not int
+                    or type(length) is not int
+                    or not 0 <= offset < offset + length <= text_units
+                ):
+                    exclude_from_openai = True
+                    continue
+                if entity_type in SENSITIVE_ENTITIES:
                     ranges.append((offset, length))
+                else:
+                    excluded_ranges.append((offset, length))
         thread = message.get("message_thread_id")
         if message.get("is_topic_message") is not True or type(thread) is not int:
             thread = None
-        return cls(chat_id, message_id, thread, text, ranges)
+        return cls(
+            chat_id,
+            message_id,
+            thread,
+            text,
+            ranges,
+            excluded_ranges,
+            exclude_from_openai,
+        )
 
 
 @dataclass
@@ -127,6 +155,7 @@ class Bot:
         clock: Callable[[], float] = monotonic,
         draw: Callable[[], float] = random,
         wait: Callable[[float], None] = sleep,
+        openai: ResponsesAPI | None = None,
     ) -> None:
         self.api = api
         self.groups = groups
@@ -134,6 +163,7 @@ class Bot:
         self.clock = clock
         self.draw = draw
         self.wait = wait
+        self.openai = openai
         self.state = {chat_id: GroupState() for chat_id in groups}
         self.seen_updates: set[int] = set()
 
@@ -170,22 +200,48 @@ class Bot:
         policy = self.groups[message.chat_id]
         if not state.can_reply(self.clock(), policy):
             return
-        if not command:
-            probability = (
-                policy.unhappy_probability
-                if UNHAPPY.search(text)
-                else policy.normal_probability
+        draw = None if command else self.draw()
+        if draw is not None and draw >= policy.unhappy_probability:
+            return
+
+        source = ""
+        analysis = None
+        if self.openai is not None and not message.exclude_from_openai:
+            ranges = message.sensitive_ranges + message.openai_excluded_ranges
+            if command:
+                # Mask the original command before scrubbing its arguments and
+                # give the model the canonical command without the bot username.
+                prefix_end = (
+                    len(message.text) - len(message.text.lstrip()) + len(first_word)
+                )
+                ranges.append((0, prefix_end))
+            source = clean_text(message.text, ranges).strip()
+            if command:
+                source = f"/grumble {source}"
+            source = bounded_text(source)
+            analysis = self.openai.analyze(source)
+
+        if draw is not None:
+            unhappy = (
+                analysis.unhappy if analysis is not None else bool(UNHAPPY.search(text))
             )
-            if self.draw() >= probability:
+            probability = (
+                policy.unhappy_probability if unhappy else policy.normal_probability
+            )
+            if draw >= probability:
                 return
+        reply = None
+        if analysis is not None and self.openai is not None:
+            reply = self.openai.generate(source, analysis)
+        if reply is None:
+            reply = grumble(message.text, message.sensitive_ranges)
         try:
-            self._send(message)
+            self._send(message, reply)
         finally:
             # A timeout can hide a successful send. Budget it conservatively.
             state.record_send(self.clock())
 
-    def _send(self, message: Message) -> None:
-        text = grumble(message.text, message.sensitive_ranges)
+    def _send(self, message: Message, text: str) -> None:
         for attempt in range(2):
             try:
                 self.api.send_reply(

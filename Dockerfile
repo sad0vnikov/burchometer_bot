@@ -4,6 +4,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY src/burchometr/ ./burchometr/
+COPY pyproject.toml ./
+COPY src/burchometr/ ./src/burchometr/
+RUN python -m pip install --no-cache-dir .
 USER 10001:10001
 CMD ["python", "-m", "burchometr"]

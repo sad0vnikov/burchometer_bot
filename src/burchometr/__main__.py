@@ -4,12 +4,15 @@ import os
 import re
 import signal
 import sys
+from asyncio import Runner
 from collections.abc import Sequence
+from contextlib import ExitStack
 from time import sleep
 from types import FrameType
 
 from .bot import COMMAND, Bot, Message, poll_updates, retry_read
 from .config import ConfigError, load_settings
+from .openai_analysis import ResponsesAPI
 from .telegram import TelegramAPI, TelegramError
 
 LOGGER = logging.getLogger("burchometr")
@@ -77,7 +80,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 username,
                 len(settings.groups),
             )
-            Bot(api, settings.groups, username).run()
+            with ExitStack() as stack:
+                openai = None
+                if settings.openai_api_key:
+                    runner = stack.enter_context(Runner())
+                    openai = ResponsesAPI(
+                        settings.openai_api_key, settings.openai_model, runner
+                    )
+                Bot(api, settings.groups, username, openai=openai).run()
     except TelegramError as error:
         LOGGER.error("%s.", error)
         if error.code == 409:
