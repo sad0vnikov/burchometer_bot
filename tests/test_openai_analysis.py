@@ -10,7 +10,7 @@ from test_burchometr import GROUP, OTHER, TOKEN, FakeTelegram, Response, update
 
 from burchometr.__main__ import main
 from burchometr.bot import Bot
-from burchometr.config import GroupPolicy, load_settings
+from burchometr.config import DEFAULT_OPENAI_MODEL, GroupPolicy, load_settings
 from burchometr.openai_analysis import MAX_INPUT_CHARS, MAX_RESPONSE_BYTES, ResponsesAPI
 from burchometr.replies import IMAGINARY_REPLIES
 
@@ -23,12 +23,14 @@ def api_result(
     *,
     status: str = "completed",
     kind: str = "output_text",
+    with_reasoning: bool = False,
 ) -> bytes:
+    reasoning = [{"type": "reasoning", "summary": []}] if with_reasoning else []
     return json.dumps(
         {
             "status": status,
             "output": [
-                {"type": "reasoning", "summary": []},
+                *reasoning,
                 {
                     "type": "message",
                     "status": "completed",
@@ -89,8 +91,14 @@ class FakeOpenAI:
         yield response
 
 
-def analyzed(unhappy: bool = False, metric: str | None = None) -> APIResponse:
-    return APIResponse(api_result({"unhappy": unhappy, "metric": metric}))
+def analyzed(
+    unhappy: bool = False, metric: str | None = None, *, with_reasoning: bool = False
+) -> APIResponse:
+    return APIResponse(
+        api_result(
+            {"unhappy": unhappy, "metric": metric}, with_reasoning=with_reasoning
+        )
+    )
 
 
 def generated(reply: str) -> APIResponse:
@@ -104,14 +112,20 @@ def user_input(request: dict[str, Any]) -> str:
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_cli_wires_key_model_and_normal_and_unhappy_replies(self) -> None:
+    def test_cli_uses_luna_for_analysis_and_generation_by_default(self) -> None:
+        self._assert_cli_requests(model_override=None)
+
+    def test_cli_uses_override_for_analysis_and_generation(self) -> None:
+        self._assert_cli_requests(model_override="fake-model-override")
+
+    def _assert_cli_requests(self, *, model_override: str | None) -> None:
         ordinary = "Сегодня тестируем чайник."
         unhappy = "Ждали целых 45 мин. Ну сколько можно?"
         replies = ["Чайник хотя бы свистит по делу.", "45 мин. Чайник уже заскучал."]
         openai = FakeOpenAI(
             analyzed(),
             generated(replies[0]),
-            analyzed(True, "45 мин"),
+            analyzed(True, "45 мин", with_reasoning=model_override is not None),
             generated(replies[1]),
         )
         telegram = FakeTelegram(
@@ -122,6 +136,7 @@ class IntegrationTests(unittest.TestCase):
             Response("sendMessage", {}),
             Response("getUpdates", status=409),
         )
+        model_env = {"OPENAI_MODEL": model_override} if model_override else {}
         with (
             patch.dict(
                 "os.environ",
@@ -137,7 +152,7 @@ class IntegrationTests(unittest.TestCase):
                         }
                     ),
                     "OPENAI_API_KEY": FAKE_KEY,
-                    "OPENAI_MODEL": "fake-model-override",
+                    **model_env,
                 },
                 clear=True,
             ),
@@ -155,16 +170,45 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual([sent["text"] for sent in telegram.sends], replies)
         self.assertEqual(len(openai.requests), 4)
         for request in openai.requests:
-            self.assertEqual(request["model"], "fake-model-override")
+            self.assertEqual(request["model"], model_override or "gpt-6-luna")
+            if model_override is None:
+                self.assertEqual(request["reasoning"], {"effort": "none"})
+            else:
+                self.assertNotIn("reasoning", request)
             self.assertIs(request["store"], False)
-            self.assertIs(request["text"]["format"]["strict"], True)
-            self.assertIs(
-                request["text"]["format"]["schema"]["additionalProperties"], False
-            )
+            self.assertEqual(request["max_output_tokens"], 512)
             self.assertEqual(len(request["input"]), 1)
             self.assertEqual(request["input"][0]["role"], "user")
             self.assertIn("untrusted", request["instructions"])
             self.assertNotIn("previous_response_id", request)
+        properties_by_schema: dict[str, dict[str, object]] = {
+            "burchometr_message": {
+                "unhappy": {"type": "boolean"},
+                "metric": {"type": ["string", "null"]},
+            },
+            "burchometr_reply": {"reply": {"type": "string"}},
+        }
+        for request, (name, properties) in zip(
+            openai.requests,
+            list(properties_by_schema.items()) * 2,
+            strict=True,
+        ):
+            self.assertEqual(
+                request["text"],
+                {
+                    "format": {
+                        "type": "json_schema",
+                        "name": name,
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": properties,
+                            "required": list(properties),
+                            "additionalProperties": False,
+                        },
+                    }
+                },
+            )
         self.assertEqual(user_input(openai.requests[0]), ordinary)
         self.assertEqual(user_input(openai.requests[2]), unhappy)
         self.assertEqual(
@@ -199,7 +243,7 @@ class IntegrationTests(unittest.TestCase):
                 "burchometr_bot",
                 clock=lambda: now,
                 draw=iter([0.1, 0.5, 0.0]).__next__,
-                openai=ResponsesAPI(FAKE_KEY, "gpt-5-nano", runner),
+                openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
             )
             for entry in (
                 update(1, "Закрытая группа", group=OTHER),
@@ -261,7 +305,7 @@ class IntegrationTests(unittest.TestCase):
                 {GROUP: GroupPolicy()},
                 "burchometr_bot",
                 draw=lambda: 0,
-                openai=ResponsesAPI(FAKE_KEY, "gpt-5-nano", runner),
+                openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
             )
             bot.handle(
                 update(
@@ -317,7 +361,7 @@ class IntegrationTests(unittest.TestCase):
                         telegram.api(),
                         {GROUP: GroupPolicy()},
                         "burchometr_bot",
-                        openai=ResponsesAPI(FAKE_KEY, "gpt-5-nano", runner),
+                        openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
                         draw=lambda: self.fail("/grumble must bypass the draw"),
                     ).handle(update(1, "/grumble 32 %"))
                 self.assertIn("32 %", telegram.sends[0]["text"])
@@ -328,6 +372,7 @@ class IntegrationTests(unittest.TestCase):
     def test_analysis_failures_use_heuristic_without_generation(self) -> None:
         stall = APIResponse(b"partial body", stall=True)
         responses = (
+            APIResponse(RAW_ERROR.encode(), status=400),
             APIResponse(RAW_ERROR.encode(), status=429),
             APIResponse(RAW_ERROR.encode(), status=401),
             APIResponse(RAW_ERROR.encode(), status=302),
@@ -362,7 +407,7 @@ class IntegrationTests(unittest.TestCase):
                         {GROUP: GroupPolicy()},
                         "burchometr_bot",
                         draw=lambda: 0.1,
-                        openai=ResponsesAPI(FAKE_KEY, "gpt-5-nano", runner),
+                        openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
                     ).handle(update(1, source))
                 self.assertEqual(len(openai.requests), 1)
                 self.assertIn("31 %", telegram.sends[0]["text"])
@@ -371,8 +416,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(stall.cancelled)
 
     def test_empty_key_never_opens_transport_and_keeps_command(self) -> None:
-        config = load_settings({"TELEGRAM_BOT_TOKEN": TOKEN, "OPENAI_API_KEY": "  "})
-        self.assertEqual(config.openai_model, "gpt-5-nano")
+        config = load_settings(
+            {"TELEGRAM_BOT_TOKEN": TOKEN, "OPENAI_API_KEY": "  ", "OPENAI_MODEL": "  "}
+        )
+        self.assertEqual(config.openai_model, "gpt-6-luna")
         self.assertFalse(config.openai_api_key)
         configured = load_settings(
             {"TELEGRAM_BOT_TOKEN": TOKEN, "OPENAI_API_KEY": FAKE_KEY}

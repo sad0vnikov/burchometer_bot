@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .config import DEFAULT_OPENAI_MODEL
 from .replies import METRIC, SENSITIVE, format_metric
 
 if TYPE_CHECKING:
@@ -253,8 +252,8 @@ class ResponsesAPI:
             "max_output_tokens": 512,
             "text": {"format": response_format},
         }
-        if self._model == DEFAULT_OPENAI_MODEL:
-            payload["reasoning"] = {"effort": "minimal"}
+        if self._model == "gpt-6-luna":
+            payload["reasoning"] = {"effort": "none"}
         headers = {"Authorization": f"Bearer {self._api_key}"}
         # One POST, with a single deadline for connection and the entire body.
         async with (
