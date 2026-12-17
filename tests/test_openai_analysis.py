@@ -71,10 +71,6 @@ class FakeOpenAI:
         self.requests: list[dict[str, Any]] = []
 
     @asynccontextmanager
-    async def session(self, **kwargs: object) -> AsyncIterator["FakeOpenAI"]:
-        yield self
-
-    @asynccontextmanager
     async def post(
         self,
         url: str,
@@ -152,7 +148,7 @@ class IntegrationTests(unittest.TestCase):
                     *args, **kwargs, draw=iter([0.05, 0.5]).__next__
                 ),
             ),
-            patch("burchometr.openai_analysis.ClientSession", openai.session),
+            patch("burchometr.openai_analysis._post", openai.post),
             self.assertLogs("burchometr", "INFO") as logs,
         ):
             self.assertEqual(main([]), 1)
@@ -191,7 +187,7 @@ class IntegrationTests(unittest.TestCase):
         now = 0.0
         with (
             asyncio.Runner() as runner,
-            patch("burchometr.openai_analysis.ClientSession", openai.session),
+            patch("burchometr.openai_analysis._post", openai.post),
         ):
             bot = Bot(
                 telegram.api(),
@@ -257,7 +253,7 @@ class IntegrationTests(unittest.TestCase):
         )
         with (
             asyncio.Runner() as runner,
-            patch("burchometr.openai_analysis.ClientSession", openai.session),
+            patch("burchometr.openai_analysis._post", openai.post),
         ):
             telegram = FakeTelegram(Response("sendMessage", {}))
             bot = Bot(
@@ -315,7 +311,7 @@ class IntegrationTests(unittest.TestCase):
                 telegram = FakeTelegram(Response("sendMessage", {}))
                 with (
                     asyncio.Runner() as runner,
-                    patch("burchometr.openai_analysis.ClientSession", openai.session),
+                    patch("burchometr.openai_analysis._post", openai.post),
                 ):
                     Bot(
                         telegram.api(),
@@ -358,7 +354,7 @@ class IntegrationTests(unittest.TestCase):
                 telegram = FakeTelegram(Response("sendMessage", {}))
                 with (
                     asyncio.Runner() as runner,
-                    patch("burchometr.openai_analysis.ClientSession", openai.session),
+                    patch("burchometr.openai_analysis._post", openai.post),
                     patch("burchometr.openai_analysis.REQUEST_SECONDS", 0.02),
                 ):
                     Bot(
@@ -384,7 +380,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn(FAKE_KEY, repr(configured))
         with (
             asyncio.Runner() as runner,
-            patch("burchometr.openai_analysis.ClientSession") as transport,
+            patch("burchometr.openai_analysis._post") as transport,
         ):
             telegram = FakeTelegram(Response("sendMessage", {}))
             Bot(

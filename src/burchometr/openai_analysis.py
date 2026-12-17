@@ -2,12 +2,16 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from typing import TYPE_CHECKING
 
 from .config import DEFAULT_OPENAI_MODEL
 from .replies import METRIC, SENSITIVE, format_metric
+
+if TYPE_CHECKING:
+    from aiohttp import ClientResponse
 
 LOGGER = logging.getLogger("burchometr")
 RESPONSES_URL = "https://api.openai.com/v1/responses"
@@ -159,6 +163,30 @@ def bounded_text(text: str) -> str:
     return source.strip()
 
 
+@asynccontextmanager
+async def _post(
+    url: str,
+    *,
+    headers: dict[str, str],
+    json: dict[str, object],
+    allow_redirects: bool,
+) -> AsyncIterator["ClientResponse"]:
+    from aiohttp import ClientError, ClientSession, ClientTimeout
+
+    try:
+        async with (
+            ClientSession(timeout=ClientTimeout(total=REQUEST_SECONDS)) as session,
+            session.post(
+                url, headers=headers, json=json, allow_redirects=allow_redirects
+            ) as response,
+        ):
+            yield response
+    except TimeoutError:
+        raise
+    except ClientError:
+        raise OSError("OpenAI transport error") from None
+
+
 class ResponsesAPI:
     def __init__(self, api_key: str, model: str, runner: asyncio.Runner) -> None:
         self._api_key = api_key
@@ -202,8 +230,12 @@ class ResponsesAPI:
             LOGGER.warning(
                 "OpenAI: превышено время запроса. Используется локальный разбор."
             )
-        except (ClientError, OSError):
+        except OSError:
             LOGGER.warning("OpenAI: сбой соединения. Используется локальный разбор.")
+        except ImportError:
+            LOGGER.warning(
+                "OpenAI: клиент HTTPS недоступен. Используется локальный разбор."
+            )
         except (ValueError, RecursionError):
             LOGGER.warning(
                 "OpenAI: некорректный результат. Используется локальный разбор."
@@ -227,8 +259,7 @@ class ResponsesAPI:
         # One POST, with a single deadline for connection and the entire body.
         async with (
             asyncio.timeout(REQUEST_SECONDS),
-            ClientSession(timeout=ClientTimeout(total=REQUEST_SECONDS)) as session,
-            session.post(
+            _post(
                 RESPONSES_URL, headers=headers, json=payload, allow_redirects=False
             ) as response,
         ):
