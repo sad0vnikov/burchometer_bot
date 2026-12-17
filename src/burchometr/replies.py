@@ -36,19 +36,25 @@ IMAGINARY_REPLIES = (
 )
 
 
-def grumble(text: str, sensitive_ranges: list[tuple[int, int]]) -> str:
+def clean_text(text: str, sensitive_ranges: list[tuple[int, int]]) -> str:
     # Telegram entity offsets count UTF-16 code units, including surrogate pairs.
     encoded = bytearray(text.encode("utf-16-le", errors="surrogatepass"))
     for offset, length in sensitive_ranges:
         start, end = 2 * offset, 2 * (offset + length)
         if 0 <= start < end <= len(encoded):
             encoded[start:end] = b" \x00" * length
-    clean = SENSITIVE.sub(" ", encoded.decode("utf-16-le", errors="replace"))
-    matches = list(METRIC.finditer(clean))
+    return SENSITIVE.sub(" ", encoded.decode("utf-16-le", errors="replace"))
+
+
+def format_metric(match: re.Match[str]) -> str:
+    number = match["number"]
+    unit = match["unit"]
+    return f"{number} {unit.lower()}" if unit else number
+
+
+def grumble(text: str, sensitive_ranges: list[tuple[int, int]]) -> str:
+    matches = list(METRIC.finditer(clean_text(text, sensitive_ranges)))
     if not matches:
         return choice(IMAGINARY_REPLIES)
     match = next((candidate for candidate in matches if candidate["unit"]), matches[0])
-    number = match["number"]
-    unit = match["unit"]
-    metric = f"{number} {unit.lower()}" if unit else number
-    return choice(METRIC_REPLIES).format(metric=metric)
+    return choice(METRIC_REPLIES).format(metric=format_metric(match))
