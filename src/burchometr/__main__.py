@@ -66,7 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     api = TelegramAPI(settings.token)
     previous_handler = signal.signal(signal.SIGTERM, request_stop)
     try:
-        username = retry_read(api.get_username, sleep)
+        username, bot_id = retry_read(api.get_identity, sleep)
         if retry_read(api.webhook_is_set, sleep):
             LOGGER.error(
                 "У токена установлен webhook. Для polling сначала отключите его."
@@ -87,7 +87,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     openai = ResponsesAPI(
                         settings.openai_api_key, settings.openai_model, runner
                     )
-                Bot(api, settings.groups, username, openai=openai).run()
+                Bot(api, settings.groups, username, bot_id=bot_id, openai=openai).run()
     except TelegramError as error:
         LOGGER.error("%s.", error)
         if error.code == 409:

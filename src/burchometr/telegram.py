@@ -102,15 +102,19 @@ class TelegramAPI:
             )
         raise TelegramError(method, "некорректный ответ Telegram")
 
-    def get_username(self) -> str:
+    def get_identity(self) -> tuple[str, int | None]:
         result = self._call("getMe", {}, REQUEST_TIMEOUT)
         if isinstance(result, dict):
             username = result.get("username")
             if isinstance(username, str) and re.fullmatch(
                 r"[a-zA-Z0-9_]{1,32}", username
             ):
-                return username
+                bot_id = result.get("id")
+                return username, bot_id if type(bot_id) is int and bot_id > 0 else None
         raise TelegramError("getMe", "в ответе Telegram нет имени бота")
+
+    def get_username(self) -> str:
+        return self.get_identity()[0]
 
     def webhook_is_set(self) -> bool:
         result = self._call("getWebhookInfo", {}, REQUEST_TIMEOUT)
@@ -137,7 +141,7 @@ class TelegramAPI:
 
     def send_reply(
         self, chat_id: int, message_id: int, text: str, thread_id: int | None
-    ) -> None:
+    ) -> int | None:
         payload: dict[str, object] = {
             "chat_id": chat_id,
             "text": text,
@@ -145,4 +149,9 @@ class TelegramAPI:
         }
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
-        self._call("sendMessage", payload, REQUEST_TIMEOUT)
+        result = self._call("sendMessage", payload, REQUEST_TIMEOUT)
+        if isinstance(result, dict):
+            sent_id = result.get("message_id")
+            if type(sent_id) is int and sent_id > 0:
+                return sent_id
+        return None
