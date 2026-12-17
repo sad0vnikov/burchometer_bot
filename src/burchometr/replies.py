@@ -1,0 +1,54 @@
+import re
+from random import choice
+
+UNHAPPY = re.compile(
+    r"\b(?:бесит|достало|надоело|заело|кошмар|ужас(?:но)?|отвратительно|"
+    r"опять\s+(?:сломалось|лежит|упало|тормозит)|"
+    r"не\s+(?:работает|устраивает)|сколько\s+можно)\b",
+    re.IGNORECASE,
+)
+
+# Only interpolate a short number and a unit from this list, never the source text.
+SENSITIVE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://|www\.|[\w.+-]+@|"
+    r"(?:[\w-]+\.)+[a-zа-яё]{2,}(?![\w-]))\S*"
+    r"|(?<![0-9])\+?[0-9](?:[(). \t\u00a0\u202f-]*[0-9]){6,}(?![0-9])",
+    re.IGNORECASE,
+)
+METRIC = re.compile(
+    r"(?<![\w,./+:-])"
+    r"(?P<number>[+-]?[0-9]{1,4}(?:[.,][0-9]{1,2})?)"
+    r"(?:[ \t\u00a0\u202f]*(?P<unit>%|мс|сек|мин|час|км|гб|мб|"
+    r"ms|sec|min|km|gb|mb|s|ч|с)(?![\w/]))?"
+    r"(?![\w%]|[.,:/-][0-9])",
+    re.IGNORECASE,
+)
+
+METRIC_REPLIES = (
+    "Уже {metric}. Кажется, пора выдать ситуации отдельный стул.",
+    "Вижу {metric}. Вздох получился вполне измеримый.",
+    "При {metric} ситуация просит чай и небольшую передышку.",
+)
+IMAGINARY_REPLIES = (
+    "По вымышленной шкале ворчания тут три вздоха и один чай.",
+    "Мой воображаемый прибор насчитал два «ну вот» подряд.",
+    "У выдуманного индекса терпения сегодня перерыв на чай.",
+)
+
+
+def grumble(text: str, sensitive_ranges: list[tuple[int, int]]) -> str:
+    # Telegram entity offsets count UTF-16 code units, including surrogate pairs.
+    encoded = bytearray(text.encode("utf-16-le", errors="surrogatepass"))
+    for offset, length in sensitive_ranges:
+        start, end = 2 * offset, 2 * (offset + length)
+        if 0 <= start < end <= len(encoded):
+            encoded[start:end] = b" \x00" * length
+    clean = SENSITIVE.sub(" ", encoded.decode("utf-16-le", errors="replace"))
+    matches = list(METRIC.finditer(clean))
+    if not matches:
+        return choice(IMAGINARY_REPLIES)
+    match = next((candidate for candidate in matches if candidate["unit"]), matches[0])
+    number = match["number"]
+    unit = match["unit"]
+    metric = f"{number} {unit.lower()}" if unit else number
+    return choice(METRIC_REPLIES).format(metric=metric)
