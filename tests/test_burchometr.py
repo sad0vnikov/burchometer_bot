@@ -109,7 +109,8 @@ def update(
         "update_id": update_id,
         "message": {
             "chat": {"id": group, "type": chat_type},
-            "from": {"is_bot": sender_bot},
+            "from": {"id": 71, "is_bot": sender_bot, "first_name": "Test sender"},
+            "date": 1_767_225_600,
             "message_id": message_id if message_id is not None else update_id,
             "text": text,
             **fields,
@@ -366,6 +367,10 @@ class ConfigAndCliTests(unittest.TestCase):
             self.assertNotIn(TOKEN, str(error.exception))
         with self.assertRaises(ConfigError):
             load_settings({})
+        with self.assertRaises(ConfigError) as error:
+            load_settings({"TELEGRAM_BOT_TOKEN": TOKEN, "BURCHOMETR_LOG_LEVEL": TOKEN})
+        self.assertIn("BURCHOMETR_LOG_LEVEL", str(error.exception))
+        self.assertNotIn(TOKEN, str(error.exception))
 
     def test_empty_allowlist_never_opens_transport(self) -> None:
         with (

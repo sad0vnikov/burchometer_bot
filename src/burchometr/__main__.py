@@ -23,7 +23,7 @@ def request_stop(signum: int, frame: FrameType | None) -> None:
 
 
 def discover_chat_id(api: TelegramAPI, username: str, marker: str) -> int:
-    LOGGER.info("Ожидаю в группе /grumble@%s с кодом проверки.", username)
+    LOGGER.info("Ожидаю в группе команду /grumble для этого бота с кодом проверки.")
     for update in poll_updates(api, sleep):
         message = Message.from_update(update)
         if message is None:
@@ -65,6 +65,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     api = TelegramAPI(settings.token)
     previous_handler = signal.signal(signal.SIGTERM, request_stop)
+    previous_level = LOGGER.level
+    LOGGER.setLevel(settings.log_level)
     try:
         username, bot_id = retry_read(api.get_identity, sleep)
         if retry_read(api.webhook_is_set, sleep):
@@ -76,8 +78,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(discover_chat_id(api, username, marker))
         else:
             LOGGER.info(
-                "Запущен polling для @%s. Разрешено групп: %d.",
-                username,
+                "Запущен опрос Telegram. Разрешено групп: %d.",
                 len(settings.groups),
             )
             with ExitStack() as stack:
@@ -100,6 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         LOGGER.info("Опрос Telegram остановлен.")
     finally:
+        LOGGER.setLevel(previous_level)
         signal.signal(signal.SIGTERM, previous_handler)
     return 0
 
