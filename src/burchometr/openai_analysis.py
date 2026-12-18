@@ -222,9 +222,7 @@ class ResponsesAPI:
             result = self._run(ANALYSIS_INSTRUCTIONS, source, ANALYSIS_FORMAT)
             return _parse_analysis(result, source) if result is not None else None
         except ValueError:
-            LOGGER.warning(
-                "OpenAI: некорректный анализ. Используется локальный разбор."
-            )
+            LOGGER.warning("openai_failed reason=invalid_analysis")
             return None
 
     def generate(self, source: str, analysis: Analysis) -> str | None:
@@ -263,9 +261,7 @@ class ResponsesAPI:
                 else None
             )
         except ValueError:
-            LOGGER.warning(
-                "OpenAI: некорректная реплика. Используется локальный ответ."
-            )
+            LOGGER.warning("openai_failed reason=invalid_reply")
             return None
 
     def _run(
@@ -274,19 +270,13 @@ class ResponsesAPI:
         try:
             return self._runner.run(self._request(instructions, data, response_format))
         except TimeoutError:
-            LOGGER.warning(
-                "OpenAI: превышено время запроса. Используется локальный разбор."
-            )
+            LOGGER.warning("openai_failed reason=timeout")
         except OSError:
-            LOGGER.warning("OpenAI: сбой соединения. Используется локальный разбор.")
+            LOGGER.warning("openai_failed reason=transport")
         except ImportError:
-            LOGGER.warning(
-                "OpenAI: клиент HTTPS недоступен. Используется локальный разбор."
-            )
+            LOGGER.warning("openai_failed reason=client_unavailable")
         except (ValueError, RecursionError):
-            LOGGER.warning(
-                "OpenAI: некорректный результат. Используется локальный разбор."
-            )
+            LOGGER.warning("openai_failed reason=invalid_response")
         return None
 
     async def _request(
@@ -312,7 +302,7 @@ class ResponsesAPI:
         ):
             if response.status != 200:
                 LOGGER.warning(
-                    "OpenAI: HTTP %d. Используется локальный разбор.", response.status
+                    "openai_failed reason=http_error status=%d", response.status
                 )
                 return None
             body = bytearray()

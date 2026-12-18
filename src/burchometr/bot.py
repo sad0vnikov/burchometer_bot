@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from random import random
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, Literal
 
 from .config import GroupPolicy
 from .openai_analysis import (
@@ -14,6 +14,7 @@ from .openai_analysis import (
     MAX_INPUT_CHARS,
     MAX_QUESTION_CHARS,
     MAX_TOPIC_CHARS,
+    Analysis,
     ResponsesAPI,
     bounded_text,
 )
@@ -25,8 +26,11 @@ COMMAND = re.compile(r"/grumble(?:@(?P<target>[a-zA-Z0-9_]+))?", re.IGNORECASE)
 ADDRESSED_COMMAND = re.compile(r"(?<!\S)/[a-zA-Z0-9_]+@([a-zA-Z0-9_]+)\b")
 SENSITIVE_ENTITIES = ("url", "text_link", "phone_number", "email", "mention")
 OPENAI_EXCLUDED_ENTITIES = ("text_mention", "blockquote", "expandable_blockquote")
-FOLLOW_UP_WINDOW_SECONDS = 60
-MAX_FOLLOW_UPS = 3
+LINK_ENTITIES = ("url", "text_link", "email")
+MENTION = re.compile(r"@[a-zA-Z0-9_]{1,32}")
+USERNAME_NEIGHBOR = re.compile(r"[a-zA-Z0-9_@]")
+DIRECT_WINDOW_SECONDS = 60
+MAX_DIRECT_REPLIES = 3
 CONTEXT_TTL_SECONDS = 20 * 60
 MAX_CONTEXTS_PER_CHAT = 32
 CONTEXT_LOST_REPLY = "Потерял нить. Напомни тему через /grumble."
@@ -40,6 +44,21 @@ def topic_id(message: dict[str, Any]) -> int | None:
     return None
 
 
+def mentioned_username(encoded: bytes, offset: int, length: int) -> str | None:
+    # Telegram counts UTF-16 code units, even if an emoji occupies two units.
+    start, end = 2 * offset, 2 * (offset + length)
+    mention = encoded[start:end].decode("utf-16-le", errors="replace")
+    before = encoded[max(0, start - 2) : start].decode("utf-16-le", errors="replace")
+    after = encoded[end : end + 2].decode("utf-16-le", errors="replace")
+    if (
+        MENTION.fullmatch(mention)
+        and not USERNAME_NEIGHBOR.fullmatch(before)
+        and not USERNAME_NEIGHBOR.fullmatch(after)
+    ):
+        return mention[1:].casefold()
+    return None
+
+
 @dataclass(frozen=True)
 class Message:
     chat_id: int
@@ -49,6 +68,7 @@ class Message:
     sensitive_ranges: list[tuple[int, int]]
     openai_excluded_ranges: list[tuple[int, int]]
     exclude_from_openai: bool
+    mentioned_usernames: frozenset[str]
 
     @classmethod
     def from_update(cls, update: dict[str, Any]) -> "Message | None":
@@ -79,13 +99,17 @@ class Message:
             return None
         ranges = []
         excluded_ranges = []
+        mentioned_usernames = set()
         exclude_from_openai = (
             "forward_origin" in message
             or "forward_date" in message
             or message.get("is_automatic_forward") is True
         )
         if isinstance(entities, list):
-            text_units = len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+            encoded = text.encode("utf-16-le", errors="surrogatepass")
+            text_units = len(encoded) // 2
+            mentions = []
+            links = []
             for entity in entities:
                 if not isinstance(entity, dict):
                     continue
@@ -104,6 +128,19 @@ class Message:
                     ranges.append((offset, length))
                 else:
                     excluded_ranges.append((offset, length))
+                if entity_type == "mention":
+                    mentions.append((offset, length))
+                elif entity_type in LINK_ENTITIES:
+                    links.append((offset, length))
+            for offset, length in mentions:
+                if any(
+                    offset < start + size and start < offset + length
+                    for start, size in links
+                ):
+                    continue
+                username = mentioned_username(encoded, offset, length)
+                if username is not None:
+                    mentioned_usernames.add(username)
         return cls(
             chat_id,
             message_id,
@@ -112,6 +149,7 @@ class Message:
             ranges,
             excluded_ranges,
             exclude_from_openai,
+            frozenset(mentioned_usernames),
         )
 
     def openai_source(
@@ -143,27 +181,34 @@ class GroupState:
     seen_messages: set[int] = field(default_factory=set)
     last_reply: float | None = None
     replies: deque[float] = field(default_factory=deque)
-    follow_ups: deque[float] = field(default_factory=deque)
+    direct_replies: deque[float] = field(default_factory=deque)
     conversations: OrderedDict[int, Conversation] = field(default_factory=OrderedDict)
 
-    def can_reply(self, now: float, policy: GroupPolicy) -> bool:
+    def reply_skip_reason(
+        self, now: float, policy: GroupPolicy
+    ) -> Literal["cooldown", "reply_limit"] | None:
         while self.replies and now - self.replies[0] >= policy.window_seconds:
             self.replies.popleft()
         if (
             self.last_reply is not None
             and now - self.last_reply < policy.cooldown_seconds
         ):
-            return False
-        return len(self.replies) < policy.max_replies
+            return "cooldown"
+        if len(self.replies) >= policy.max_replies:
+            return "reply_limit"
+        return None
 
     def record_send(self, now: float) -> None:
         self.last_reply = now
         self.replies.append(now)
 
-    def can_follow_up(self, now: float) -> bool:
-        while self.follow_ups and now - self.follow_ups[0] >= FOLLOW_UP_WINDOW_SECONDS:
-            self.follow_ups.popleft()
-        return len(self.follow_ups) < MAX_FOLLOW_UPS
+    def can_reply_directly(self, now: float) -> bool:
+        while (
+            self.direct_replies
+            and now - self.direct_replies[0] >= DIRECT_WINDOW_SECONDS
+        ):
+            self.direct_replies.popleft()
+        return len(self.direct_replies) < MAX_DIRECT_REPLIES
 
     def expire_contexts(self, now: float) -> None:
         for message_id, context in list(self.conversations.items()):
@@ -246,14 +291,21 @@ class Bot:
 
     def handle(self, update: dict[str, Any]) -> None:
         message = Message.from_update(update)
-        if message is None or message.chat_id not in self.groups:
+        if message is None:
+            LOGGER.debug("update_skipped reason=message_filter")
+            return
+        LOGGER.debug("text_update_received")
+        if message.chat_id not in self.groups:
+            LOGGER.debug("update_skipped reason=group_not_allowed")
             return
         update_id = update["update_id"]
         if update_id in self.seen_updates:
+            LOGGER.debug("update_skipped reason=duplicate_update")
             return
         self.seen_updates.add(update_id)
         state = self.state[message.chat_id]
         if message.message_id in state.seen_messages:
+            LOGGER.debug("update_skipped reason=duplicate_message")
             return
         state.seen_messages.add(message.message_id)
 
@@ -263,31 +315,35 @@ class Bot:
         if command:
             target = command["target"]
             if target and target.casefold() != self.username:
+                LOGGER.debug("update_skipped reason=other_bot_command")
                 return
         elif first_word.startswith("/") or any(
             target.casefold() != self.username
             for target in ADDRESSED_COMMAND.findall(text)
         ):
+            LOGGER.debug("update_skipped reason=unsupported_or_other_bot_command")
             return
 
         if not command:
             previous_id = self._reply_to_bot(update["message"], message)
-            if previous_id is not None:
-                self._continue(message, state, previous_id)
+            mentioned = self.username in message.mentioned_usernames
+            if previous_id is not None or mentioned:
+                LOGGER.debug("route_selected route=direct")
+                self._direct(message, state, previous_id, mentioned=mentioned)
                 return
 
+        LOGGER.debug("route_selected route=%s", "command" if command else "initiative")
         policy = self.groups[message.chat_id]
-        if not state.can_reply(self.clock(), policy):
+        skip_reason = state.reply_skip_reason(self.clock(), policy)
+        if skip_reason is not None:
+            LOGGER.debug("update_skipped reason=%s", skip_reason)
             return
         draw = None if command else self.draw()
         if draw is not None and draw >= policy.unhappy_probability:
+            LOGGER.debug("update_skipped reason=probability")
             return
 
-        source = ""
-        analysis = None
-        if self.openai is not None:
-            source = message.openai_source(command=bool(command))
-            analysis = self.openai.analyze(source)
+        source, analysis = self._analyze(message, command=bool(command))
 
         if draw is not None:
             unhappy = (
@@ -297,12 +353,9 @@ class Bot:
                 policy.unhappy_probability if unhappy else policy.normal_probability
             )
             if draw >= probability:
+                LOGGER.debug("update_skipped reason=probability")
                 return
-        reply = None
-        if analysis is not None and self.openai is not None:
-            reply = self.openai.generate(source, analysis)
-        if reply is None:
-            reply = grumble(message.text, message.sensitive_ranges)
+        reply = self._generate(message, source, analysis)
         try:
             self._send_with_context(
                 message, state, reply, bounded_text(source, MAX_TOPIC_CHARS)
@@ -310,6 +363,28 @@ class Bot:
         finally:
             # A timeout can hide a successful send. Budget it conservatively.
             state.record_send(self.clock())
+
+    def _analyze(
+        self, message: Message, *, command: bool = False
+    ) -> tuple[str, Analysis | None]:
+        if self.openai is None:
+            return "", None
+        source = message.openai_source(command=command)
+        if not source:
+            LOGGER.debug("openai_skipped reason=no_eligible_text")
+            return "", None
+        return source, self.openai.analyze(source)
+
+    def _generate(
+        self, message: Message, source: str, analysis: Analysis | None
+    ) -> str:
+        if self.openai is not None and analysis is not None:
+            reply = self.openai.generate(source, analysis)
+            if reply is not None:
+                LOGGER.debug("reply_selected source=openai")
+                return reply
+        LOGGER.debug("reply_selected source=local")
+        return grumble(message.text, message.sensitive_ranges)
 
     def _reply_to_bot(self, packet: dict[str, Any], message: Message) -> int | None:
         if self.bot_id is None or "external_reply" in packet:
@@ -332,32 +407,46 @@ class Bot:
         previous_id = previous.get("message_id")
         return previous_id if type(previous_id) is int and previous_id > 0 else None
 
-    def _continue(self, message: Message, state: GroupState, previous_id: int) -> None:
+    def _direct(
+        self,
+        message: Message,
+        state: GroupState,
+        previous_id: int | None,
+        *,
+        mentioned: bool,
+    ) -> None:
         now = self.clock()
-        if not state.can_follow_up(now):
+        if not state.can_reply_directly(now):
+            LOGGER.debug("update_skipped reason=direct_limit")
             return
         state.expire_contexts(now)
-        context = state.conversations.get(previous_id)
-        reply = CONTEXT_LOST_REPLY
+        context = (
+            state.conversations.get(previous_id) if previous_id is not None else None
+        )
+        topic = ""
+        expires_at = None
         if context is not None:
-            reply = FOLLOW_UP_FALLBACK
+            topic, expires_at = context.topic, context.expires_at
             question = message.openai_source(limit=MAX_QUESTION_CHARS)
+            answer = None
             if self.openai is not None and question:
-                answer = self.openai.follow_up(
-                    question, context.topic, context.previous_reply
-                )
-                if answer is not None:
-                    reply = answer
+                answer = self.openai.follow_up(question, topic, context.previous_reply)
+            elif self.openai is not None:
+                LOGGER.debug("openai_skipped reason=no_eligible_text")
+            LOGGER.debug("reply_selected source=%s", "openai" if answer else "local")
+            reply = answer or FOLLOW_UP_FALLBACK
+        elif mentioned:
+            source, analysis = self._analyze(message)
+            reply = self._generate(message, source, analysis)
+            topic = bounded_text(source, MAX_TOPIC_CHARS)
+        else:
+            LOGGER.debug("reply_selected source=local reason=context_missing")
+            reply = CONTEXT_LOST_REPLY
         try:
-            if context is None:
-                self._send(message, reply)
-            else:
-                self._send_with_context(
-                    message, state, reply, context.topic, expires_at=context.expires_at
-                )
+            self._send_with_context(message, state, reply, topic, expires_at=expires_at)
         finally:
-            # Continuations have a separate budget, including ambiguous sends.
-            state.follow_ups.append(self.clock())
+            # Direct replies share a budget, including ambiguous sends.
+            state.direct_replies.append(self.clock())
 
     def _send_with_context(
         self,
@@ -378,20 +467,30 @@ class Bot:
     def _send(self, message: Message, text: str) -> int | None:
         for attempt in range(2):
             try:
-                return self.api.send_reply(
+                sent_id = self.api.send_reply(
                     message.chat_id, message.message_id, text, message.thread_id
                 )
             except TelegramError as error:
                 if error.code == 401:
+                    LOGGER.warning("send_failed reason=telegram_error status=401")
                     raise
                 if error.code != 429:
-                    LOGGER.warning("%s. Отправка без повтора.", error)
+                    if error.code is None:
+                        LOGGER.warning("send_failed reason=transport_or_response")
+                    else:
+                        LOGGER.warning(
+                            "send_failed reason=telegram_error status=%d", error.code
+                        )
                     return None
                 pause = error.retry_after or 2
-                LOGGER.warning("%s. Пауза %d с.", error, pause)
+                if attempt == 0:
+                    LOGGER.warning(
+                        "send_retry reason=telegram_rate_limit delay_seconds=%d", pause
+                    )
                 self.wait(pause)
                 if attempt == 1:
-                    LOGGER.warning(
-                        "sendMessage: повторная отправка отклонена лимитом Telegram."
-                    )
+                    LOGGER.warning("send_failed reason=telegram_rate_limit status=429")
+            else:
+                LOGGER.debug("send_succeeded")
+                return sent_id
         return None

@@ -1,9 +1,17 @@
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
+LOG_LEVELS = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
 
 
 class ConfigError(ValueError):
@@ -25,6 +33,7 @@ class Settings:
     groups: dict[int, GroupPolicy]
     openai_api_key: str = field(default="", repr=False)
     openai_model: str = DEFAULT_OPENAI_MODEL
+    log_level: int = logging.INFO
 
 
 def _unique_keys(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -99,9 +108,15 @@ def load_settings(environ: Mapping[str, str]) -> Settings:
                 "Настройки группы в BURCHOMETR_GROUPS должны быть JSON-объектом."
             )
         policies[int(chat_id)] = _group_policy(policy)
+    level = environ.get("BURCHOMETR_LOG_LEVEL", "").strip().upper() or "INFO"
+    if level not in LOG_LEVELS:
+        raise ConfigError(
+            "BURCHOMETR_LOG_LEVEL должен быть DEBUG, INFO, WARNING, ERROR или CRITICAL."
+        )
     return Settings(
         token,
         policies,
         openai_api_key=environ.get("OPENAI_API_KEY", "").strip(),
         openai_model=environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL,
+        log_level=LOG_LEVELS[level],
     )

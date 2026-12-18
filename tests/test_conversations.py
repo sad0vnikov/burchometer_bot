@@ -18,10 +18,10 @@ from burchometr.__main__ import main
 from burchometr.bot import (
     CONTEXT_LOST_REPLY,
     CONTEXT_TTL_SECONDS,
+    DIRECT_WINDOW_SECONDS,
     FOLLOW_UP_FALLBACK,
-    FOLLOW_UP_WINDOW_SECONDS,
     MAX_CONTEXTS_PER_CHAT,
-    MAX_FOLLOW_UPS,
+    MAX_DIRECT_REPLIES,
     Bot,
 )
 from burchometr.config import DEFAULT_OPENAI_MODEL, GroupPolicy
@@ -193,9 +193,9 @@ class ConversationTests(unittest.TestCase):
         openai = FakeOpenAI(
             analyzed(),
             generated("У копирования длинные руки."),
-            *(generated(answer) for _ in range(MAX_FOLLOW_UPS + 1)),
+            *(generated(answer) for _ in range(MAX_DIRECT_REPLIES + 1)),
         )
-        telegram = FakeTelegram(*(sent(101 + n) for n in range(MAX_FOLLOW_UPS + 2)))
+        telegram = FakeTelegram(*(sent(101 + n) for n in range(MAX_DIRECT_REPLIES + 2)))
         now = 0.0
         with (
             asyncio.Runner() as runner,
@@ -239,10 +239,10 @@ class ConversationTests(unittest.TestCase):
                 update(11, "/grumble", reply_to_message=parent(101)),
             ):
                 bot.handle(entry)
-            for update_id in range(20, 20 + MAX_FOLLOW_UPS):
+            for update_id in range(20, 20 + MAX_DIRECT_REPLIES):
                 bot.handle(update(update_id, "почему?", reply_to_message=parent(101)))
             bot.handle(update(25, "слишком часто", reply_to_message=parent(101)))
-            now = float(FOLLOW_UP_WINDOW_SECONDS)
+            now = float(DIRECT_WINDOW_SECONDS)
             bot.handle(update(20, "повтор update", reply_to_message=parent(101)))
             bot.handle(
                 update(
@@ -251,11 +251,11 @@ class ConversationTests(unittest.TestCase):
             )
             bot.handle(update(31, "снова почему?", reply_to_message=parent(101)))
             bot.handle(update(32, "обычная беседа"))
-        self.assertEqual(len(openai.requests), 2 + MAX_FOLLOW_UPS + 1)
+        self.assertEqual(len(openai.requests), 2 + MAX_DIRECT_REPLIES + 1)
         self.assertEqual(len(bot.state[GROUP].replies), 1)
         self.assertEqual(
             [reply["reply_parameters"]["message_id"] for reply in telegram.sends],
-            [1, *range(20, 20 + MAX_FOLLOW_UPS), 31],
+            [1, *range(20, 20 + MAX_DIRECT_REPLIES), 31],
         )
 
     def test_limits_and_redaction_for_cached_topic_and_question(self) -> None:
