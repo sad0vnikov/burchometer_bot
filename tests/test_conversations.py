@@ -16,16 +16,27 @@ from test_openai_analysis import (
 
 from burchometr.__main__ import main
 from burchometr.bot import (
-    CONTEXT_LOST_REPLY,
     CONTEXT_TTL_SECONDS,
     DIRECT_WINDOW_SECONDS,
-    FOLLOW_UP_FALLBACK,
     MAX_CONTEXTS_PER_CHAT,
     MAX_DIRECT_REPLIES,
     Bot,
 )
 from burchometr.config import DEFAULT_OPENAI_MODEL, GroupPolicy
-from burchometr.openai_analysis import MAX_QUESTION_CHARS, MAX_TOPIC_CHARS, ResponsesAPI
+from burchometr.openai_analysis import (
+    FOLLOW_UP_INSTRUCTIONS,
+    GRUMBLER_VOICE,
+    MAX_QUESTION_CHARS,
+    MAX_TOPIC_CHARS,
+    REPLY_INSTRUCTIONS,
+    ResponsesAPI,
+)
+from burchometr.replies import (
+    CONTEXT_LOST_REPLY,
+    FOLLOW_UP_FALLBACK,
+    IMAGINARY_REPLIES,
+    METRIC_REPLIES,
+)
 
 BOT_ID = 10123
 BOT_USERNAME = "burchometr_bot"
@@ -129,7 +140,12 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(user_input(openai.requests[0]), topic)
         self.assertEqual(
             json.loads(user_input(openai.requests[1])),
-            {"message": topic, "unhappy": unhappy, "metric": None},
+            {
+                "message": topic,
+                "author": "participant_1",
+                "unhappy": unhappy,
+                "metric": None,
+            },
         )
         for request, ask, previous in (
             (openai.requests[2], question, short_reply),
@@ -142,7 +158,11 @@ class ConversationTests(unittest.TestCase):
             self.assertIn("untrusted data", request["instructions"])
             self.assertEqual(
                 json.loads(user_input(request)),
-                {"question": ask, "topic": topic, "previous_reply": previous},
+                {
+                    "current_message": {"author": "participant_1", "text": ask},
+                    "root_topic": {"author": "participant_1", "text": topic},
+                    "quoted_reply": {"addressee": "participant_1", "text": previous},
+                },
             )
         self.assertEqual(
             [reply["reply_parameters"]["message_id"] for reply in telegram.sends],
@@ -160,6 +180,177 @@ class ConversationTests(unittest.TestCase):
 
     def test_neutral_dialogue_on_another_topic(self) -> None:
         self.run_dialogue(RUST_DIALOGUE, unhappy=False)
+
+    def test_follow_up_distinguishes_speakers_with_the_same_name(self) -> None:
+        topic = "Открыл ноутбук для работы, а теперь читаю про маяки."
+        quip = "Ноутбук уже смотрит в сторону моря. За работу."
+        banter = "Робот, у тебя опять лампочка перегорела."
+        comeback = "Робот услышал. Записал как комплимент."
+        ask = "Ты кому отвечаешь, пентиум?"
+        answer = "Тебе. У пентиума ещё работает адресация."
+        name = "Тестовый Тёзка"
+        alice = {"id": 70001, "is_bot": False, "first_name": name, "username": "fake_a"}
+        bob = {"id": 70002, "is_bot": False, "first_name": name, "username": "fake_b"}
+        thread = {"is_topic_message": True, "message_thread_id": 7}
+        openai = FakeOpenAI(
+            analyzed(),
+            generated(quip),
+            generated(comeback),
+            generated(answer),
+            generated("Тогда отвечал автору реплики выше. Теперь тебе."),
+        )
+        telegram = FakeTelegram(sent(101), sent(102), sent(103), sent(104))
+        with (
+            asyncio.Runner() as runner,
+            patch("burchometr.openai_analysis._post", openai.post),
+        ):
+            bot = Bot(
+                telegram.api(),
+                {GROUP: GroupPolicy()},
+                BOT_USERNAME,
+                bot_id=BOT_ID,
+                draw=iter([0.0]).__next__,
+                openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
+            )
+            bot.handle(
+                update(
+                    1,
+                    topic,
+                    message_id=91,
+                    sender=alice,
+                    is_topic_message=True,
+                    message_thread_id=7,
+                )
+            )
+            for n, source, reply_to in ((2, banter, 101), (3, ask, 102), (4, ask, 101)):
+                bot.handle(
+                    update(
+                        n,
+                        source,
+                        message_id=90 + n,
+                        reply_to_message=parent(reply_to, **thread),
+                        quote={"text": "Подложенная цитата"},
+                        sender=bob,
+                        is_topic_message=True,
+                        message_thread_id=7,
+                    )
+                )
+        self.assertEqual(len(openai.requests), 5)
+        self.assertEqual(
+            json.loads(user_input(openai.requests[1]))["author"], "participant_1"
+        )
+        for request, source, quote, addressee in zip(
+            openai.requests[2:],
+            (banter, ask, ask),
+            (quip, comeback, quip),
+            ("participant_1", "participant_2", "participant_1"),
+            strict=True,
+        ):
+            self.assertEqual(request["instructions"], FOLLOW_UP_INSTRUCTIONS)
+            self.assertEqual(
+                json.loads(user_input(request)),
+                {
+                    "current_message": {"author": "participant_2", "text": source},
+                    "root_topic": {"author": "participant_1", "text": topic},
+                    "quoted_reply": {"addressee": addressee, "text": quote},
+                },
+            )
+        for private in (name, "70001", "70002", "fake_a", "fake_b", "Подложенная"):
+            self.assertNotIn(private, str(openai.requests))
+        self.assertEqual(
+            [reply["reply_parameters"]["message_id"] for reply in telegram.sends],
+            [91, 92, 93, 94],
+        )
+        self.assertEqual(
+            [reply["message_thread_id"] for reply in telegram.sends], [7, 7, 7, 7]
+        )
+        self.assertEqual(telegram.sends[2]["text"], answer)
+
+    def test_unidentified_participant_uses_only_current_message(self) -> None:
+        unknown = {"is_bot": False, "id": True, "first_name": "Без ID"}
+        for unidentified_root in (True, False):
+            with self.subTest(unidentified_root=unidentified_root):
+                openai = FakeOpenAI(
+                    analyzed(),
+                    generated("Сервер опять изображает тостер."),
+                    generated("Робот услышал. Записал."),
+                    generated("Тебе отвечаю. С железом бывает."),
+                )
+                telegram = FakeTelegram(sent(101), sent(102), sent(103))
+                with (
+                    asyncio.Runner() as runner,
+                    patch("burchometr.openai_analysis._post", openai.post),
+                ):
+                    bot = Bot(
+                        telegram.api(),
+                        {GROUP: GroupPolicy()},
+                        BOT_USERNAME,
+                        bot_id=BOT_ID,
+                        draw=lambda: 0.0,
+                        openai=ResponsesAPI(FAKE_KEY, DEFAULT_OPENAI_MODEL, runner),
+                    )
+                    bot.handle(
+                        update(
+                            1,
+                            "Починил сервер.",
+                            sender=unknown if unidentified_root else None,
+                        )
+                    )
+                    bot.handle(
+                        update(
+                            2,
+                            "Ну ты железяка.",
+                            reply_to_message=parent(101),
+                            sender=None if unidentified_root else unknown,
+                        )
+                    )
+                    bot.handle(
+                        update(3, "Ты кому отвечаешь?", reply_to_message=parent(102))
+                    )
+                self.assertEqual(len(openai.requests), 4)
+                self.assertEqual(
+                    json.loads(user_input(openai.requests[2])),
+                    {
+                        "current_message": {
+                            "author": "participant_1" if unidentified_root else None,
+                            "text": "Ну ты железяка.",
+                        },
+                        "root_topic": None,
+                        "quoted_reply": None,
+                    },
+                )
+                self.assertEqual(
+                    json.loads(user_input(openai.requests[3])),
+                    {
+                        "current_message": {
+                            "author": "participant_1",
+                            "text": "Ты кому отвечаешь?",
+                        },
+                        "root_topic": None,
+                        "quoted_reply": None,
+                    },
+                )
+
+    def test_prompt_voice_and_local_replies_skip_service_offers(self) -> None:
+        self.assertTrue(REPLY_INSTRUCTIONS.startswith(GRUMBLER_VOICE))
+        self.assertTrue(FOLLOW_UP_INSTRUCTIONS.startswith(GRUMBLER_VOICE))
+        self.assertIn("Never offer assistance", GRUMBLER_VOICE)
+        self.assertIn("«почему?»", FOLLOW_UP_INSTRUCTIONS)
+        self.assertIn("answer the point in context", FOLLOW_UP_INSTRUCTIONS)
+        for text in (
+            REPLY_INSTRUCTIONS,
+            FOLLOW_UP_INSTRUCTIONS,
+            CONTEXT_LOST_REPLY,
+            FOLLOW_UP_FALLBACK,
+            *IMAGINARY_REPLIES,
+            *METRIC_REPLIES,
+        ):
+            with self.subTest(text=text):
+                self.assertNotRegex(
+                    text.casefold(),
+                    r"могу помочь|пришли задачу|скинь материал|давай разбер[её]м"
+                    r"|i can help|send me your task|send me the material",
+                )
 
     def test_ordinary_why_never_uses_saved_context(self) -> None:
         openai = FakeOpenAI(
@@ -312,11 +503,12 @@ class ConversationTests(unittest.TestCase):
             bot.handle(update(3, "почему?", reply_to_message=parent(102)))
         self.assertEqual(len(openai.requests), 3)
         context = json.loads(user_input(openai.requests[2]))
-        self.assertEqual(set(context), {"topic", "question", "previous_reply"})
-        self.assertLessEqual(len(context["topic"]), MAX_TOPIC_CHARS)
-        self.assertLessEqual(len(context["question"]), MAX_QUESTION_CHARS)
-        self.assertTrue(context["question"].startswith(question_prefix))
-        self.assertTrue(context["topic"].startswith("SQLite хорошо держит данные."))
+        topic = context["root_topic"]["text"]
+        current = context["current_message"]["text"]
+        self.assertLessEqual(len(topic), MAX_TOPIC_CHARS)
+        self.assertLessEqual(len(current), MAX_QUESTION_CHARS)
+        self.assertTrue(current.startswith(question_prefix))
+        self.assertTrue(topic.startswith("SQLite хорошо держит данные."))
         for hidden in (
             local_tag,
             "example.invalid",
@@ -325,8 +517,10 @@ class ConversationTests(unittest.TestCase):
         ):
             self.assertNotIn(hidden, str(context))
         self.assertEqual(telegram.sends[-1]["text"], CONTEXT_LOST_REPLY)
+        self.assertEqual(telegram.sends[-1]["reply_parameters"]["message_id"], 3)
 
     def test_chat_isolation_eviction_and_direct_failure(self) -> None:
+        stall = APIResponse(RAW_ERROR.encode(), stall=True)
         openai = FakeOpenAI(
             *(
                 response
@@ -335,7 +529,7 @@ class ConversationTests(unittest.TestCase):
             ),
             analyzed(),
             generated("Пароль от тестового сервера лучше забыть."),
-            APIResponse(RAW_ERROR.encode(), status=503),
+            stall,
         )
         telegram = FakeTelegram(
             *(sent(101 + n) for n in range(MAX_CONTEXTS_PER_CHAT + 1)),
@@ -343,10 +537,12 @@ class ConversationTests(unittest.TestCase):
             sent(201),
             sent(202),
             sent(203),
+            sent(204),
         )
         with (
             asyncio.Runner() as runner,
             patch("burchometr.openai_analysis._post", openai.post),
+            patch("burchometr.openai_analysis.REQUEST_SECONDS", 0.05),
             self.assertLogs("burchometr") as logs,
         ):
             policy = GroupPolicy(
@@ -380,14 +576,37 @@ class ConversationTests(unittest.TestCase):
                     reply_to_message=parent(102, group=OTHER),
                 )
             )
+            # The incoming reply claims the same thread for both messages.
+            # The cached reply was sent outside that thread.
+            thread = {"is_topic_message": True, "message_thread_id": 7}
+            bot.handle(
+                update(
+                    54,
+                    "почему?",
+                    group=OTHER,
+                    is_topic_message=True,
+                    message_thread_id=7,
+                    reply_to_message=parent(101, group=OTHER, **thread),
+                )
+            )
         self.assertEqual(len(bot.state[GROUP].conversations), MAX_CONTEXTS_PER_CHAT)
         self.assertEqual(
-            [reply["text"] for reply in telegram.sends[-3:]],
-            [CONTEXT_LOST_REPLY, FOLLOW_UP_FALLBACK, CONTEXT_LOST_REPLY],
+            [reply["text"] for reply in telegram.sends[-4:]],
+            [
+                CONTEXT_LOST_REPLY,
+                FOLLOW_UP_FALLBACK,
+                CONTEXT_LOST_REPLY,
+                CONTEXT_LOST_REPLY,
+            ],
         )
+        self.assertEqual(telegram.sends[-1]["reply_parameters"]["message_id"], 54)
         self.assertEqual(len(openai.requests), 2 * (MAX_CONTEXTS_PER_CHAT + 2) + 1)
         context = json.loads(user_input(openai.requests[-1]))
-        self.assertEqual(context["topic"], "Другая группа обсуждает сервер.")
+        self.assertEqual(
+            context["root_topic"]["text"], "Другая группа обсуждает сервер."
+        )
+        self.assertTrue(stall.cancelled)
+        self.assertIn("openai_failed reason=timeout", str(logs.output))
         self.assertNotIn(RAW_ERROR, str(logs.output))
         self.assertNotIn(FAKE_KEY, str(logs.output))
-        self.assertNotIn(context["topic"], str(logs.output))
+        self.assertNotIn(context["root_topic"]["text"], str(logs.output))

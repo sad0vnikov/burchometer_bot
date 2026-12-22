@@ -14,9 +14,10 @@ from test_conversations import (
 from test_openai_analysis import FAKE_KEY, FakeOpenAI, analyzed, generated, user_input
 
 from burchometr.__main__ import main
-from burchometr.bot import CONTEXT_LOST_REPLY, DIRECT_WINDOW_SECONDS, Bot
+from burchometr.bot import DIRECT_WINDOW_SECONDS, Bot
 from burchometr.config import DEFAULT_OPENAI_MODEL, GroupPolicy
 from burchometr.openai_analysis import ResponsesAPI
+from burchometr.replies import CONTEXT_LOST_REPLY
 
 
 def entity(kind: str, prefix: str, value: str, **fields: str) -> dict[str, object]:

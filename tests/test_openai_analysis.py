@@ -213,7 +213,12 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(user_input(openai.requests[2]), unhappy)
         self.assertEqual(
             json.loads(user_input(openai.requests[3])),
-            {"message": unhappy, "unhappy": True, "metric": "45 мин"},
+            {
+                "message": unhappy,
+                "author": "participant_1",
+                "unhappy": True,
+                "metric": "45 мин",
+            },
         )
         for secret in (FAKE_KEY, ordinary, unhappy, *replies):
             self.assertNotIn(secret, str(logs.output))

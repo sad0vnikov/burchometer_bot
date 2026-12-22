@@ -103,13 +103,18 @@ def update(
     chat_type: str = "supergroup",
     message_id: int | None = None,
     sender_bot: bool = False,
+    sender: dict[str, object] | None = None,
     **fields: object,
 ) -> dict[str, Any]:
     return {
         "update_id": update_id,
         "message": {
             "chat": {"id": group, "type": chat_type},
-            "from": {"id": 71, "is_bot": sender_bot, "first_name": "Test sender"},
+            "from": (
+                {"id": 71, "is_bot": sender_bot, "first_name": "Test sender"}
+                if sender is None
+                else sender
+            ),
             "date": 1_767_225_600,
             "message_id": message_id if message_id is not None else update_id,
             "text": text,
