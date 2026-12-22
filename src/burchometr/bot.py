@@ -16,9 +16,16 @@ from .openai_analysis import (
     MAX_TOPIC_CHARS,
     Analysis,
     ResponsesAPI,
+    Utterance,
     bounded_text,
 )
-from .replies import UNHAPPY, clean_text, grumble
+from .replies import (
+    CONTEXT_LOST_REPLY,
+    FOLLOW_UP_FALLBACK,
+    UNHAPPY,
+    clean_text,
+    grumble,
+)
 from .telegram import TelegramAPI, TelegramError
 
 LOGGER = logging.getLogger("burchometr")
@@ -33,8 +40,6 @@ DIRECT_WINDOW_SECONDS = 60
 MAX_DIRECT_REPLIES = 3
 CONTEXT_TTL_SECONDS = 20 * 60
 MAX_CONTEXTS_PER_CHAT = 32
-CONTEXT_LOST_REPLY = "Потерял нить. Напомни тему через /grumble."
-FOLLOW_UP_FALLBACK = "Сейчас не получается развернуть мысль. Попробуй ещё раз."
 
 
 def topic_id(message: dict[str, Any]) -> int | None:
@@ -64,6 +69,7 @@ class Message:
     chat_id: int
     message_id: int
     thread_id: int | None
+    author_id: int | None
     text: str
     sensitive_ranges: list[tuple[int, int]]
     openai_excluded_ranges: list[tuple[int, int]]
@@ -141,10 +147,12 @@ class Message:
                 username = mentioned_username(encoded, offset, length)
                 if username is not None:
                     mentioned_usernames.add(username)
+        author_id = sender.get("id")
         return cls(
             chat_id,
             message_id,
             topic_id(message),
+            author_id if type(author_id) is int and author_id > 0 else None,
             text,
             ranges,
             excluded_ranges,
@@ -170,9 +178,26 @@ class Message:
 
 
 @dataclass(frozen=True)
+class ConversationTopic:
+    text: str
+    author_id: int | None
+    # Branches share aliases. The fixed TTL and direct reply budget bound the map.
+    aliases: dict[int, str] = field(default_factory=dict)
+
+    def participant(self, user_id: int | None) -> str | None:
+        if user_id is None:
+            return None
+        if user_id not in self.aliases:
+            self.aliases[user_id] = f"participant_{len(self.aliases) + 1}"
+        return self.aliases[user_id]
+
+
+@dataclass(frozen=True)
 class Conversation:
-    topic: str
+    topic: ConversationTopic
     previous_reply: str
+    previous_addressee: str | None
+    thread_id: int | None
     expires_at: float
 
 
@@ -355,11 +380,9 @@ class Bot:
             if draw >= probability:
                 LOGGER.debug("update_skipped reason=probability")
                 return
-        reply = self._generate(message, source, analysis)
+        reply, topic = self._start_reply(message, source, analysis)
         try:
-            self._send_with_context(
-                message, state, reply, bounded_text(source, MAX_TOPIC_CHARS)
-            )
+            self._send_with_context(message, state, reply, topic)
         finally:
             # A timeout can hide a successful send. Budget it conservatively.
             state.record_send(self.clock())
@@ -375,16 +398,21 @@ class Bot:
             return "", None
         return source, self.openai.analyze(source)
 
-    def _generate(
+    def _start_reply(
         self, message: Message, source: str, analysis: Analysis | None
-    ) -> str:
+    ) -> tuple[str, ConversationTopic]:
+        topic = ConversationTopic(
+            bounded_text(source, MAX_TOPIC_CHARS), message.author_id
+        )
         if self.openai is not None and analysis is not None:
-            reply = self.openai.generate(source, analysis)
+            reply = self.openai.generate(
+                source, analysis, author=topic.participant(message.author_id)
+            )
             if reply is not None:
                 LOGGER.debug("reply_selected source=openai")
-                return reply
+                return reply, topic
         LOGGER.debug("reply_selected source=local")
-        return grumble(message.text, message.sensitive_ranges)
+        return grumble(message.text, message.sensitive_ranges), topic
 
     def _reply_to_bot(self, packet: dict[str, Any], message: Message) -> int | None:
         if self.bot_id is None or "external_reply" in packet:
@@ -423,22 +451,16 @@ class Bot:
         context = (
             state.conversations.get(previous_id) if previous_id is not None else None
         )
-        topic = ""
+        topic = None
         expires_at = None
-        if context is not None:
+        if context is not None and context.thread_id == message.thread_id:
             topic, expires_at = context.topic, context.expires_at
-            question = message.openai_source(limit=MAX_QUESTION_CHARS)
-            answer = None
-            if self.openai is not None and question:
-                answer = self.openai.follow_up(question, topic, context.previous_reply)
-            elif self.openai is not None:
-                LOGGER.debug("openai_skipped reason=no_eligible_text")
+            answer = self._continue_reply(message, context)
             LOGGER.debug("reply_selected source=%s", "openai" if answer else "local")
             reply = answer or FOLLOW_UP_FALLBACK
         elif mentioned:
             source, analysis = self._analyze(message)
-            reply = self._generate(message, source, analysis)
-            topic = bounded_text(source, MAX_TOPIC_CHARS)
+            reply, topic = self._start_reply(message, source, analysis)
         else:
             LOGGER.debug("reply_selected source=local reason=context_missing")
             reply = CONTEXT_LOST_REPLY
@@ -448,21 +470,50 @@ class Bot:
             # Direct replies share a budget, including ambiguous sends.
             state.direct_replies.append(self.clock())
 
+    def _continue_reply(self, message: Message, context: Conversation) -> str | None:
+        if self.openai is None:
+            return None
+        source = message.openai_source(limit=MAX_QUESTION_CHARS)
+        if not source:
+            LOGGER.debug("openai_skipped reason=no_eligible_text")
+            return None
+        topic = context.topic
+        author = topic.participant(message.author_id)
+        root_author = topic.participant(topic.author_id)
+        current: Utterance = {"text": source, "author": author}
+        if author is None or root_author is None or context.previous_addressee is None:
+            return self.openai.follow_up(current)
+        return self.openai.follow_up(
+            current,
+            root_topic={"text": topic.text, "author": root_author},
+            quoted_reply={
+                "text": context.previous_reply,
+                "addressee": context.previous_addressee,
+            },
+        )
+
     def _send_with_context(
         self,
         message: Message,
         state: GroupState,
         reply: str,
-        topic: str,
+        topic: ConversationTopic | None,
         *,
         expires_at: float | None = None,
     ) -> None:
         sent_id = self._send(message, reply)
-        if sent_id is not None and self.bot_id is not None and topic:
+        if sent_id is not None and self.bot_id is not None and topic and topic.text:
             now = self.clock()
             previous_reply = bounded_text(clean_text(reply, []), MAX_FOLLOW_UP_CHARS)
             deadline = now + CONTEXT_TTL_SECONDS if expires_at is None else expires_at
-            state.remember(sent_id, Conversation(topic, previous_reply, deadline), now)
+            context = Conversation(
+                topic,
+                previous_reply,
+                topic.participant(message.author_id),
+                message.thread_id,
+                deadline,
+            )
+            state.remember(sent_id, context, now)
 
     def _send(self, message: Message, text: str) -> int | None:
         for attempt in range(2):
